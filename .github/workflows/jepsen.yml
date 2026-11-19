@@ -533,7 +533,17 @@ jobs:
         # jepsen.checker/perf shells out to gnuplot; without it the perf
         # checker returns :valid? :unknown and drags the whole run's verdict
         # down with it. graphviz is used by the timeline/graph renderers.
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gnuplot graphviz
+        #
+        # The Ubuntu package servers stall at times. A stalled download ends
+        # in "Could not wait for server fd" and fails the step, before any
+        # test runs. Acquire::Retries makes apt try a failed download again.
+        # timeout-minutes stops the step when the servers stay unreachable:
+        # the step usually takes 20 seconds, and the slowest run that still
+        # passed took 8 minutes.
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq -o Acquire::Retries=3
+          sudo apt-get install -y -qq -o Acquire::Retries=3 gnuplot graphviz
 
       - name: Install Leiningen
         run: |
