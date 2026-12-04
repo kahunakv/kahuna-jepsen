@@ -529,21 +529,75 @@ jobs:
           path: ~/.lein/self-installs
           key: lein-${{ env.LEIN_VERSION }}
 
+      - name: Find the runner image version
+        # The key of the package cache below. apt downloads only the
+        # packages that the runner image does not have, so a set of .deb
+        # files is correct for one image version only. GitHub releases an
+        # image about once a week, and one run can use two versions while a
+        # release is in progress. If ImageVersion is not set, the run id
+        # makes the key unique, and each run downloads the packages.
+        id: image
+        run: echo "version=${ImageOS:-unknown}-${ImageVersion:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache plotting tool packages
+        # The Ubuntu package servers stall at times, for one runner and not
+        # for the others. A stalled download ends in "Could not wait for
+        # server fd" or in the timeout below, before any test runs. On
+        # 2026-12-03 apt printed nothing for 10 minutes in one job of 26. The
+        # other 25 jobs completed the same step in 11 to 42 seconds. With
+        # the .deb files in a cache, a job uses the package servers only
+        # until a job on the same runner image saves the cache.
+        id: apt-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/apt-debs
+          key: apt-plotting-${{ steps.image.outputs.version }}
+
       - name: Install plotting tools
         # jepsen.checker/perf shells out to gnuplot; without it the perf
         # checker returns :valid? :unknown and drags the whole run's verdict
         # down with it. graphviz is used by the timeline/graph renderers.
         #
-        # The Ubuntu package servers stall at times. A stalled download ends
-        # in "Could not wait for server fd" and fails the step, before any
-        # test runs. Acquire::Retries makes apt try a failed download again.
-        # timeout-minutes stops the step when the servers stay unreachable:
-        # the step usually takes 20 seconds, and the slowest run that still
-        # passed took 8 minutes.
+        # Cache hit: apt installs the cached files with no package source
+        # configured, so it cannot connect to a server. The two Dir::Etc
+        # options are necessary. With the sources in place, apt downloads a
+        # package again when its lists name the same version as the cached
+        # file. `dpkg -i` is not an alternative: it installs the files in
+        # the given order, and a package fails when its pre-dependency comes
+        # later.
+        #
+        # Cache miss: apt downloads the packages, the step copies them to the
+        # cache directory, and apt installs them. The same commands run, after
+        # a warning, when the cached files do not install. `--fix-broken`
+        # lets apt repair a package that the cached files left incomplete.
+        # Acquire::Retries makes apt try a failed download again. `-q` prints
+        # one line for each download, so the log shows where a stall
+        # occurred; `-qq` printed nothing.
+        #
+        # timeout-minutes stops the step when the servers stay unreachable.
+        # The limit also stops a slow download that can complete: before
+        # Acquire::Retries, six steps passed after more than 10 minutes, and
+        # the slowest took 1005 seconds (2026-11-10).
         timeout-minutes: 10
+        env:
+          CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
         run: |
-          sudo apt-get update -qq -o Acquire::Retries=3
-          sudo apt-get install -y -qq -o Acquire::Retries=3 gnuplot graphviz
+          debs="$HOME/apt-debs"
+          if [ "$CACHE_HIT" = 'true' ]; then
+            if sudo apt-get install -y -qq \
+                 -o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/dev/null \
+                 "$debs"/*.deb; then
+              exit 0
+            fi
+            echo "::warning::The cached packages did not install. apt downloads them from the package servers."
+          fi
+          rm -rf "$debs"
+          mkdir -p "$debs"
+          sudo apt-get clean
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 --download-only --fix-broken gnuplot graphviz
+          find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp -t "$debs" {} +
+          sudo apt-get install -y -qq --fix-broken gnuplot graphviz
 
       - name: Install Leiningen
         run: |
