@@ -476,7 +476,7 @@ jobs:
       # one value, so the two can never drift apart. The compose file defines
       # six; a job that names five leaves n6 unbuilt rather than idling.
       NODES:       ${{ matrix.nodes || 'n1,n2,n3,n4,n5' }}
-      # Pinned so the Leiningen jar cache below can be keyed on it. The lein
+      # Pinned so the Leiningen cache below can be keyed on it. The lein
       # script's `stable` branch moves the version on its own; a cached jar
       # for the old version would then sit unused while every job went back
       # to the network.
@@ -516,18 +516,25 @@ jobs:
           key: nuget-${{ hashFiles('kahuna/**/*.csproj') }}
           restore-keys: nuget-
 
-      - name: Cache Leiningen jar
+      - name: Cache Leiningen
         # `lein` fetches its own standalone jar on first run, from a GitHub
         # release that redirects to release-assets.githubusercontent.com.
         # Every job used to do that fetch on every run, so one runner with a
         # bad resolver turned the whole night red: on 2026-11-02 one job of
         # 26 failed with `curl: (6) Could not resolve host` while its sibling
-        # had fetched the same jar 11 s earlier. With the jar cached, only the
-        # first run after a version bump touches the network.
+        # had fetched the same jar 11 s earlier.
+        #
+        # The cache also holds the `lein` script. It held only the jar before,
+        # and every job still downloaded the script. On 2026-12-25 four jobs
+        # of 26 failed because raw.githubusercontent.com answered 503 to that
+        # download. With both files in the cache, only the first run after a
+        # version bump touches the network.
         uses: actions/cache@v5
         with:
-          path: ~/.lein/self-installs
-          key: lein-${{ env.LEIN_VERSION }}
+          path: |
+            ~/.lein/self-installs
+            ~/.lein/bin
+          key: lein-script-jar-${{ env.LEIN_VERSION }}
 
       - name: Find the runner image version
         # The key of the package cache below. apt downloads only the
@@ -600,10 +607,17 @@ jobs:
           sudo apt-get install -y -qq --fix-broken gnuplot graphviz
 
       - name: Install Leiningen
+        # The download runs only on a cache miss. --retry-all-errors is
+        # necessary: --retry alone tries again after a 503, but not after a
+        # failed host name lookup.
         run: |
-          sudo curl -fsSL -o /usr/local/bin/lein \
-            https://raw.githubusercontent.com/technomancy/leiningen/${LEIN_VERSION}/bin/lein
-          sudo chmod +x /usr/local/bin/lein
+          script="$HOME/.lein/bin/lein"
+          if [ ! -s "$script" ]; then
+            mkdir -p "$(dirname "$script")"
+            curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 -o "$script" \
+              "https://raw.githubusercontent.com/technomancy/leiningen/${LEIN_VERSION}/bin/lein"
+          fi
+          sudo install -m 755 "$script" /usr/local/bin/lein
           lein version
 
       - name: Build Kahuna tarball
