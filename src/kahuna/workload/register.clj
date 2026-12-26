@@ -35,7 +35,15 @@
   `nil`s being indistinguishable. `invoke!` now tags every acknowledged read with
   what it actually saw (`:observed`), leaving `:value` exactly as Knossos needs
   it, and `observation-checker` makes the floor a property of the run: a history
-  with acknowledged writes and no observed value is `:unknown`, never `true`."
+  with acknowledged writes and no observed value is `:unknown`, never `true`.
+
+  ## Why there is a third one
+
+  The floor only asks whether the read path worked at all. One read that finds
+  nothing, after a write of the same register was acknowledged, is a lost write
+  or a stale read, and both checkers above let it through. That happened in run
+  51316356643, which was green: two registers read as absent less than a second
+  after a split moved them to a new partition. `presence-checker` rejects it."
   (:require [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
                     [client :as client]
@@ -96,7 +104,8 @@
           ;; `:value` is what Knossos checks and is left exactly as the model
           ;; wants it — nil for an empty register. `:observed` is the extra
           ;; field that says which *kind* of nil this is, and nothing but
-          ;; `observation-checker` reads it. Keeping them separate is the whole
+          ;; `observation-checker` and `presence-checker` read it. Keeping them
+          ;; separate is the whole
           ;; point: encoding the distinction into `:value` (a sentinel like
           ;; :absent) would make `cas-register` compare :absent against nil and
           ;; report every legitimately-empty read as a violation.
@@ -223,6 +232,98 @@
            :else
            (assoc obs :valid? true)))))))
 
+;; ---------------------------------------------------------------------------
+;; Registers that disappear
+;; ---------------------------------------------------------------------------
+
+(defn absent-after-present
+  "The acknowledged reads that found no register where one had to exist.
+
+  This workload never deletes a register and never sets an expiry, so a register
+  that exists once exists for the rest of the run. An acknowledged write or CAS
+  proves that it exists, and so does a read that was served a value. A read
+  *invoked after* that proof completed must therefore find the register.
+
+  A read that was already in flight is not a violation: it can take effect
+  before the write. An `:info` write is not proof, because it may never apply.
+
+  Returns a vector of `{:key, :present, :read}`: the op that proved the register
+  exists, and the read that did not find it."
+  [history]
+  (->> (h/history history)
+       (h/filter h/client-op?)
+       (reduce
+         (fn [{:keys [present pending] :as acc} {:keys [process value] :as op}]
+           (if (= :invoke (:type op))
+             ;; What was known when this op began is what it is judged against.
+             (assoc-in acc [:pending process] (get present (key value)))
+             (let [k      (key value)
+                   proof  (get pending process)
+                   ok?    (= :ok (:type op))
+                   absent? (= :absent (:observed op))]
+               (cond-> (update acc :pending dissoc process)
+                 (and ok? absent? proof)
+                 (update :violations conj {:key k, :present proof, :read op})
+
+                 (and ok?
+                      (not (contains? present k))
+                      (or (#{:write :cas} (:f op))
+                          (#{:value :blank} (:observed op))))
+                 (assoc-in [:present k] op)))))
+         {:present {}, :pending {}, :violations []})
+       :violations))
+
+(defn presence-checker
+  "Rejects a run in which a register that had to exist was read as absent.
+
+  Knossos cannot see this: the read reaches `cas-register` with a nil value,
+  which matches any state. See `absent-after-present` for the rule.
+
+  It makes no claim for ephemeral registers. They live in the memory of the
+  leader, so a killed node loses them by design."
+  [durability]
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (if (= kc/ephemeral durability)
+        {:valid? true, :skipped :ephemeral}
+        (let [violations (absent-after-present history)]
+          {:valid?          (empty? violations)
+           :violation-count (count violations)
+           ;; Ten are enough to find the moment in the node logs. A broken
+           ;; read path can produce hundreds.
+           :violations      (vec (take 10 violations))})))))
+
+;; ---------------------------------------------------------------------------
+;; The limit on indeterminate ops
+;; ---------------------------------------------------------------------------
+
+(defrecord UntilIndeterminate [remaining gen]
+  gen/Generator
+  (op [_ test ctx]
+    (when (pos? remaining)
+      (when-let [[op gen'] (gen/op gen test ctx)]
+        [op (UntilIndeterminate. remaining gen')])))
+
+  (update [_ test ctx event]
+    (UntilIndeterminate. (cond-> remaining (= :info (:type event)) dec)
+                         (gen/update gen test ctx event))))
+
+(defn until-indeterminate
+  "Ends `gen` after `n` of its ops came back `:info`.
+
+  Each `:info` write or CAS stays concurrent with every later op on its key, so
+  the search space of Knossos doubles with each one. `--ops-per-key` alone does
+  not bound them. A client whose node is cut off gets `:must-retry` at once and
+  invokes again at once, so it can spend the ops of a key by itself: in run
+  51936520471 one client made 33 of the 40 ops of key 64, 30 of the 40 were
+  `:info`, and the search ran out of memory at 11 GB.
+
+  The key ends here and the clients move to a fresh one, so a run checks more
+  keys, not fewer ops. Ops already in flight at the limit still complete, so a
+  key can pass it by one less than the number of clients per key."
+  [n gen]
+  (UntilIndeterminate. n gen))
+
 (defn- r [_ _] {:type :invoke, :f :read,  :value nil})
 (defn- w [_ _] {:type :invoke, :f :write, :value (rand-int 5)})
 (defn- cas [_ _] {:type :invoke, :f :cas, :value [(rand-int 5) (rand-int 5)]})
@@ -231,7 +332,8 @@
   "Options:
     :durability   kahuna.client/persistent (default) or /ephemeral
     :key-count    how many independent registers to exercise concurrently
-    :ops-per-key  history length per key before rotating to a fresh one"
+    :ops-per-key  history length per key before rotating to a fresh one
+    :max-info-per-key  indeterminate ops per key before rotating to a fresh one"
   [opts]
   (let [durability (:durability opts kc/persistent)]
     {:client    (RegisterClient. nil durability)
@@ -253,7 +355,10 @@
                    ;; ordinary; the run as a whole never observing a value is
                    ;; the read path being broken. A per-key floor would fire on
                    ;; the first and miss the second.
-                   :observations (observation-checker)})
+                   :observations (observation-checker)
+                   ;; Also over the whole history, because it is linear-time and
+                   ;; needs no search: one verdict that names every key.
+                   :presence     (presence-checker durability)})
      ;; Per-key concurrency is the dominant term in Knossos's search cost — it
      ;; is roughly exponential in the number of processes concurrently touching
      ;; one key. 3 keeps histories checkable; 5+ regularly ran out of memory.
@@ -262,4 +367,5 @@
                   (range)
                   (fn [k]
                     (->> (gen/mix [r w cas])
-                         (gen/limit (:ops-per-key opts 200)))))}))
+                         (gen/limit (:ops-per-key opts 200))
+                         (until-indeterminate (:max-info-per-key opts 15)))))}))

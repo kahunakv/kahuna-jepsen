@@ -11,7 +11,7 @@ kills and pauses nodes:
 
 | Workload | What it checks |
 |---|---|
-| `register` | linearizability of a CAS register over the KV store (Knossos), plus a floor that refuses to certify a run whose reads observed nothing |
+| `register` | linearizability of a CAS register over the KV store (Knossos), plus a floor that refuses to certify a run whose reads observed nothing, and a check that no register disappears after it existed |
 | `lock` | mutual exclusion + fencing-token monotonicity, lease-aware |
 | `append` | serializability of interactive transactions (Elle list-append) |
 | `sequencer` | no id handed out twice, allocation-range integrity, idempotent replay |
@@ -236,6 +236,11 @@ A run ends with a verdict map and either `Everything looks good!` or
   state — so this is the only thing standing between a broken read path and a
   green run. It has happened: 1543 blind reads across four jobs, all
   `:valid? true`. See [FINDINGS.md](FINDINGS.md).
+- `:presence {:valid? false}` (register) — a read found no register after an
+  acknowledged write, or an earlier read, proved that it exists. The workload
+  never deletes, so this is a lost write or a stale read. `:violations` gives
+  the key, the op that proved it exists, and the read. Knossos reports nothing
+  for the same history, for the reason in the previous item.
 - `:insufficient-data` (snapshot) — either fewer than 25 reads landed inside a
   proven protection window, or every one of them was served by the key's
   current revision and so never touched retained history. Both are vacuous

@@ -162,6 +162,14 @@ So: turn `--concurrency-per-key` down before anything else, keep `-Xmx` below
 the VM's actual RAM, and prefer a longer run at lower density over a dense one
 that cannot be checked. **An unanalyzable history proves nothing.**
 
+`--max-info-per-key` (default 15) bounds the second term. `--ops-per-key` does
+not: a client whose node is cut off gets `:must-retry` at once and invokes again
+at once, so it can spend most of a key's operations by itself. In run
+`51936520471` one client made 33 of the 40 operations of a key, 30 of the 40
+were `:info`, and the search ran out of memory with an 11 GB heap. The same
+history cut at 15 `:info` operations is analyzed in 48 ms. At the limit the
+clients move to a fresh key.
+
 ## Replication factor: what the placed profile tests, and what it cannot
 
 By default every voter hosts every partition, and none of the placement code

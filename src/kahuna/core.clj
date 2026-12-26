@@ -716,6 +716,15 @@
     :default 100
     :parse-fn read-string]
 
+   [nil "--max-info-per-key COUNT" "Indeterminate operations per register before
+                                   rotating keys (register workload). Each one
+                                   doubles Knossos's search space, and a client
+                                   on a cut-off node can make every operation of
+                                   a key indeterminate."
+    :default 15
+    :parse-fn read-string
+    :validate [pos? "must be positive"]]
+
    [nil "--revision-retention COUNT" "Persisted MVCC revisions to keep per key
                                      (0 = the server default, keep forever).
                                      Set this to give the snapshot workload

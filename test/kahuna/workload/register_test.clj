@@ -16,8 +16,11 @@
   refused everything could not get through this file."
   (:require [clojure.test :refer :all]
             [jepsen.checker :as checker]
+            [jepsen.generator :as gen]
+            [jepsen.generator.context :as ctx]
             [jepsen.independent :as independent]
             [knossos.model :as model]
+            [kahuna.client :as kc]
             [kahuna.workload.register :as register]))
 
 (def test-map {})
@@ -184,3 +187,140 @@
   (let [ops [(write-ok 0 3) (read-ok 0 3 :value)]]
     (is (true? (:valid? (check-floor (register/observation-checker 1) ops))))
     (is (= :unknown (:valid? (check-floor (register/observation-checker 2) ops))))))
+
+;; ---------------------------------------------------------------------------
+;; Registers that disappear
+;; ---------------------------------------------------------------------------
+
+(defn- by
+  "`o`, invoked or completed by `process`."
+  [process o]
+  (assoc o :process process))
+
+(defn- invoke [process f k v]
+  (by process (op :invoke f (independent/tuple k v))))
+
+(defn check-presence
+  ([ops] (check-presence kc/persistent ops))
+  ([durability ops]
+   (checker/check (register/presence-checker durability)
+                  test-map (vec (reindex ops)) {})))
+
+(def vanished-register
+  "Key 119 of run 51316356643, reduced: `write 2` acknowledged at 504.476 s, a
+  split moved the key at 504.9 s, and a read that began at 505.386 s found
+  nothing. That run was green."
+  [(invoke 487 :write 119 2)
+   (by 487 (write-ok 119 2))
+   (invoke 487 :read 119 nil)
+   (by 487 (read-ok 119 nil :absent))])
+
+(deftest a-register-that-disappears-is-a-violation
+  (let [r (check-presence vanished-register)]
+    (is (false? (:valid? r)))
+    (is (= 1 (:violation-count r)))
+    (is (= 119 (:key (first (:violations r)))))
+    (is (= 1 (:index (:present (first (:violations r))))))
+    (is (= 3 (:index (:read (first (:violations r))))))))
+
+(deftest the-floor-alone-lets-a-vanished-register-through
+  ;; Why the floor is not enough: one good read anywhere satisfies it.
+  (let [ops (concat vanished-register
+                    [(invoke 1 :read 5 nil) (by 1 (read-ok 5 3 :value))])]
+    (is (true? (:valid? (check-floor ops))))
+    (is (false? (:valid? (check-presence ops))))))
+
+(deftest an-absent-read-with-no-proof-of-existence-is-fine
+  (testing "a register that nobody wrote"
+    (is (true? (:valid? (check-presence
+                          [(invoke 0 :read 1 nil)
+                           (by 0 (read-ok 1 nil :absent))])))))
+  (testing "a write that is indeterminate or failed proves nothing"
+    (doseq [t [:info :fail]]
+      (is (true? (:valid? (check-presence
+                            [(invoke 0 :write 1 3)
+                             (by 0 (op t :write (independent/tuple 1 3)))
+                             (invoke 1 :read 1 nil)
+                             (by 1 (read-ok 1 nil :absent))])))
+          (str t))))
+  (testing "a write of another key proves nothing about this one"
+    (is (true? (:valid? (check-presence
+                          [(invoke 0 :write 2 3)
+                           (by 0 (write-ok 2 3))
+                           (invoke 1 :read 1 nil)
+                           (by 1 (read-ok 1 nil :absent))]))))))
+
+(deftest a-read-in-flight-during-the-write-may-find-nothing
+  ;; The read began before the write was acknowledged, so it can take effect
+  ;; first. To reject this would report a correct server.
+  (is (true? (:valid? (check-presence
+                        [(invoke 1 :read 1 nil)
+                         (invoke 0 :write 1 3)
+                         (by 0 (write-ok 1 3))
+                         (by 1 (read-ok 1 nil :absent))])))))
+
+(deftest a-served-value-also-proves-that-the-register-exists
+  ;; The write is indeterminate, but a read saw it land.
+  (let [r (check-presence [(invoke 0 :write 1 3)
+                           (by 0 (op :info :write (independent/tuple 1 3)))
+                           (invoke 1 :read 1 nil)
+                           (by 1 (read-ok 1 3 :value))
+                           (invoke 1 :read 1 nil)
+                           (by 1 (read-ok 1 nil :absent))])]
+    (is (false? (:valid? r)))
+    (is (= 1 (:violation-count r)))))
+
+(deftest an-ephemeral-register-may-disappear
+  (let [r (check-presence kc/ephemeral vanished-register)]
+    (is (true? (:valid? r)))
+    (is (= :ephemeral (:skipped r)))))
+
+(deftest nemesis-ops-are-ignored
+  ;; They share the history, and their values are not key tuples.
+  (is (false? (:valid? (check-presence
+                         (concat [(by :nemesis (op :info :kill :one))
+                                  (by :nemesis (op :info :kill {"n3" :killed}))]
+                                 vanished-register))))))
+
+(deftest the-workload-runs-the-presence-checker
+  ;; The checker is worth nothing if it is not composed into the verdict.
+  (let [c (:checker (register/workload {}))]
+    (is (contains? (:checker-map c {:presence nil}) :presence))))
+
+;; ---------------------------------------------------------------------------
+;; The limit on indeterminate ops
+;; ---------------------------------------------------------------------------
+
+(defn- drive
+  "Asks `gen` for ops one at a time from a single client and completes each with
+  the next of `types`. Returns how many ops the generator yielded."
+  [gen types]
+  (let [context (ctx/context {:concurrency 1})]
+    (loop [gen gen, types types, n 0]
+      (if-let [[o gen'] (and (seq types) (gen/op gen test-map context))]
+        (let [done (assoc o :type (first types))]
+          (recur (-> gen'
+                     (gen/update test-map context o)
+                     (gen/update test-map context done))
+                 (rest types)
+                 (inc n)))
+        n))))
+
+(defn- writes [] (gen/repeat {:f :write, :value 1}))
+
+(deftest the-key-ends-at-the-limit-of-indeterminate-ops
+  (is (= 3 (drive (register/until-indeterminate 3 (writes))
+                  (repeat 40 :info)))))
+
+(deftest only-indeterminate-ops-count-towards-the-limit
+  (testing "a key with determinate ops runs to its full length"
+    (is (= 40 (drive (register/until-indeterminate 3 (writes))
+                     (take 40 (cycle [:ok :fail]))))))
+  (testing "the third :info ends it, however many other ops came between"
+    (is (= 7 (drive (register/until-indeterminate 3 (writes))
+                    (concat [:ok :info :fail :info :ok :ok :info]
+                            (repeat 40 :ok)))))))
+
+(deftest the-op-limit-still-applies
+  (is (= 5 (drive (register/until-indeterminate 3 (gen/limit 5 (writes)))
+                  (repeat 40 :ok)))))
