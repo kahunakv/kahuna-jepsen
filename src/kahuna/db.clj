@@ -21,6 +21,12 @@
 (def data-dir (str dir "/storage/data"))
 (def wal-dir  (str dir "/storage/wal"))
 
+(def rejoin-file
+  "Holds this node's rejoin state while it is out of the roster; see
+  `rejoin-state`. Under `dir`, so teardown removes it, and outside the storage
+  directories, so a wipe does not."
+  (str dir "/rejoin-state"))
+
 (def raft-port
   "Raft/replication port. Also the HTTPS API port — Kahuna binds both from the
   same --https-ports/--raft-port pair, which is why the nemesis's network
@@ -400,6 +406,37 @@
              "else echo left; fi; "
              "rm -f " pidfile)))))
 
+(defn rejoin-state
+  "Where this node is between leaving the roster and being a voter again:
+
+  * `:out` — it left and was wiped. It stays down until `join!` starts it.
+  * `:joining` — `join!` started it with --join-existing, and it was not yet a
+    voter when last checked.
+  * nil — an ordinary member.
+
+  Kept in a file on the node because two nemeses need it and share nothing
+  else: the placement and membership nemeses take a node out, and the `kill`
+  fault's `:start :all` starts every node. A plain start of a wiped node boots
+  a static-discovery member that no roster names. It never initializes, and
+  while it runs, `join!` cannot start the node with --join-existing:
+  start-stop-daemon finds the process and does nothing. Each such rejoin held
+  the nemesis thread for the whole `await-voter!` timeout, with every other
+  fault stopped (2027-01-01 nightly: three rejoins, 270 s of a 600 s run)."
+  []
+  (case (str/trim (c/su (c/exec :bash :-c (str "cat " rejoin-file
+                                               " 2>/dev/null || true"))))
+    ""        nil
+    "out"     :out
+    "joining" :joining))
+
+(defn set-rejoin-state!
+  "Records this node's rejoin state; nil makes it an ordinary member again."
+  [state]
+  (c/su
+    (if state
+      (c/exec :echo (name state) :> rejoin-file)
+      (c/exec :rm :-f rejoin-file))))
+
 (defn wipe-data!
   "Deletes this node's RocksDB data and WAL, so the next start is a genuinely
   fresh member rather than one carrying a log from a membership epoch it is no
@@ -407,8 +444,12 @@
 
   Rejoining *with* the old log is a different scenario, and not obviously a
   supported one — see FINDINGS.md. Testing it by accident would manufacture
-  findings this suite could not defend."
+  findings this suite could not defend.
+
+  Marks the node `:out` first, so that only `join!` can start it again (see
+  `rejoin-state`)."
   [_test _node]
+  (set-rejoin-state! :out)
   (c/su
     (c/exec :rm :-rf data-dir wal-dir)
     (c/exec :mkdir :-p data-dir wal-dir)))
@@ -833,11 +874,18 @@
   Waits for promotion to Voter, not merely for the HTTP port to answer. A node
   answers /v1/cluster/membership within a second of starting and can spend a
   further minute as a Learner; returning at the first 200 would report a join
-  as complete while the cluster was still one voter short."
+  as complete while the cluster was still one voter short.
+
+  The node stays `:joining` after a timeout (see `rejoin-state`), so a `kill`
+  that lands before the next attempt restarts it with --join-existing too. That
+  is safe if the join did commit in the meantime: the leader answers a join
+  request from a current member with success."
   [test node]
+  (set-rejoin-state! :joining)
   (start! test node true)
   (if (await-voter! node)
-    :joined
+    (do (set-rejoin-state! nil)
+        :joined)
     :join-timeout))
 
 (defn db
@@ -888,15 +936,23 @@
       ;; NOT time-to-ready — see `await-up!` for why that is not observable
       ;; from here — so nothing downstream may subtract it from recovery and
       ;; call the remainder consensus latency.
-      (let [t0    (System/nanoTime)
-            _     (start! test node)
-            open? (await-up! node)
-            ms    (long (/ (- (System/nanoTime) t0) 1e6))]
-        (when-not open?
-          (warn node "did not answer within" start-ready-timeout-ms "ms of starting"))
-        {:started      true
-         :port-open    open?
-         :port-open-ms ms}))
+      ;;
+      ;; The caller is the :kill fault, which starts every node and does not
+      ;; know that another nemesis took one out of the roster. That node is not
+      ;; its to start; see `rejoin-state`.
+      (let [state (rejoin-state)]
+        (if (= :out state)
+          {:started false :rejoin-state :out}
+          (let [t0    (System/nanoTime)
+                _     (start! test node (= :joining state))
+                open? (await-up! node)
+                ms    (long (/ (- (System/nanoTime) t0) 1e6))]
+            (when-not open?
+              (warn node "did not answer within" start-ready-timeout-ms "ms of starting"))
+            (cond-> {:started      true
+                     :port-open    open?
+                     :port-open-ms ms}
+              state (assoc :rejoin-state state))))))
 
     (kill! [this test node]
       ;; Same self-kill hazard as stop!: the nemesis happily kills a node it

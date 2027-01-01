@@ -69,7 +69,9 @@
   gRPC transport Kahuna uses, the failure detector is disabled
   (`PingInterval = TimeSpan.Zero`). A SIGKILLed node therefore stays in the
   roster indefinitely, so `kill` never changes membership behind this nemesis's
-  back, and a node this nemesis removed never comes back on its own."
+  back, and a node this nemesis removed never comes back on its own. The `kill`
+  fault's `:start :all` does not bring it back either: the node is marked as out
+  of the roster, and only `:join` starts it (`kahuna.db/rejoin-state`)."
   (:require [clojure.tools.logging :refer [info warn]]
             [jepsen [control :as c]
                     [generator :as gen]
