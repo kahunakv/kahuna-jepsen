@@ -13,6 +13,7 @@
             [clojure.test :refer [deftest is testing]]
             [jepsen [control :as c]
                     [db :as db]]
+            [kahuna.client :as kc]
             [kahuna.db :as kdb]))
 
 (defn- local-exec
@@ -103,3 +104,43 @@
       (kdb/wipe-data! {} "n1")
       (is (.isDirectory (io/file kdb/data-dir)))
       (is (= :out (kdb/rejoin-state))))))
+
+;; ---------------------------------------------------------------------------
+;; Follower reads
+;; ---------------------------------------------------------------------------
+
+(deftest follower-read-flags-appear-only-when-asked-for
+  (let [args  #(set (kdb/start-args (merge {:nodes ["n1" "n2" "n3"]} %) "n1"))
+        lag   :--commit-admission-lag-ms
+        reads :--follower-reads]
+    (is (not-any? (args {}) [lag reads]))
+    (is (every? (args {:follower-reads true :commit-admission-lag-ms 2000}) [lag 2000 reads]))
+    (testing "the lag alone, which changes the writes and not the reads"
+      (is ((args {:commit-admission-lag-ms 2000}) lag))
+      (is (not ((args {:commit-admission-lag-ms 2000}) reads))))))
+
+(deftest follower-read-counters-are-read-from-the-dashboard-rows
+  ;; The rows are what a three-node Kahuna ad6b32f3 answered on 2027-01-01, with
+  ;; the follower-read metrics added to the endpoint's list.
+  (let [lag      {:source "kahuna" :metric "kahuna.kv.replica_read.closed_lag_ms"
+                  :tags "" :kind "Gauge" :count 1 :last 3186}
+        declined {:source "kahuna" :metric "kahuna.kv.replica_read.declined_total"
+                  :tags "reason=not_closed" :kind "Counter" :count 1}
+        served   {:source "kahuna" :metric "kahuna.kv.replica_read.served_total"
+                  :tags "kind=get" :kind "Counter" :count 4}
+        other    {:source "kahuna" :metric "kahuna.kv.write.admitted"
+                  :tags "class=direct" :kind "Counter" :count 9}
+        counters #(with-redefs [kc/dashboard-metrics (constantly %)]
+                    (kdb/follower-read-counters "n1"))]
+    (is (= {:served {"get" 4} :declined {"not_closed" 1} :suspended {} :closed-lag-ms 3186}
+           (counters [lag declined served other])))
+    (testing "a node that served nothing was measured"
+      (is (= {:served {} :declined {} :suspended {} :closed-lag-ms 3186}
+             (counters [lag other]))))
+    (testing "a build that does not list the metrics was not"
+      (is (nil? (counters [other])))
+      (is (nil? (counters nil))))
+    (testing "neither was a node that is down"
+      (is (nil? (with-redefs [kc/dashboard-metrics
+                              (fn [_] (throw (java.net.ConnectException. "refused")))]
+                  (kdb/follower-read-counters "n1")))))))

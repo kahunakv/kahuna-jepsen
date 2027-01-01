@@ -173,6 +173,29 @@ jobs:
             revision_retention: 4
             revision_cleanup_interval: 10
             kill_targets: one,majority
+          # The `partition` job again, with reads answered by followers. Only
+          # the snapshot workload names a read timestamp. At an admission lag of
+          # 2 s a follower serves a read that is about 3 to 4 s old. On
+          # 2027-01-01 the `partition` job had 191 of 567 reads older than 4 s,
+          # and four of the five nodes do not lead the partition. The 5 s that
+          # the Kahuna guide recommends would leave 101.
+          #
+          # The fault has to be `partition`. A follower that is cut off stays
+          # behind and still answers its clients, which is where a wrong rule
+          # shows. With the closed-timestamp check removed from the server, a
+          # local run with network cuts failed on `:stability`, and one with
+          # `pause` passed: a paused node answers nobody, and catches up as soon
+          # as it runs again. `kill` leaves too few old pins (44 of 247 reads
+          # older than 4 s in the job above).
+          - workload: snapshot
+            faults: partition
+            concurrency: 10
+            ops_per_key: 60
+            time_limit: 300
+            revision_retention: 4
+            revision_cleanup_interval: 10
+            commit_admission_lag_ms: 2000
+            follower_reads: true
           # `pause` (SIGSTOP) is the fault the other jobs cannot simulate: the
           # process keeps its TCP connections and its leases but stops answering,
           # so peers see a live-but-mute node rather than a refused connection or
@@ -675,8 +698,10 @@ jobs:
         # narrows what a job claims, which is not something to apply broadly by
         # accident.
         #
-        # --force-compaction and --key-range are the two exceptions: both are
-        # switches, so they are present or absent rather than carrying a value.
+        # --force-compaction, --key-range and --follower-reads are the
+        # exceptions: they are switches, so they are present or absent rather
+        # than carrying a value. --commit-admission-lag-ms is absent unless a
+        # job sets it, so the other jobs keep the server's own default.
         # --key-range is the one flag here that changes what the cluster *does*
         # rather than only what the harness does -- it registers the workload's
         # key space for key-order routing before any client starts.
@@ -714,6 +739,8 @@ jobs:
             --range-interval ${{ matrix.range_interval || 20 }} \
             ${{ matrix.force_compaction && '--force-compaction' || '' }} \
             ${{ matrix.key_range && '--key-range' || '' }} \
+            ${{ matrix.commit_admission_lag_ms && format('--commit-admission-lag-ms {0}', matrix.commit_admission_lag_ms) || '' }} \
+            ${{ matrix.follower_reads && '--follower-reads' || '' }} \
             ${{ matrix.read_lock && format('--read-lock {0}', matrix.read_lock) || '' }} \
             --tarball target/kahuna.tar.gz
 

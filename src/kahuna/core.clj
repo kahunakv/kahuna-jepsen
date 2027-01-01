@@ -9,11 +9,13 @@
                     [tests :as tests]]
             [jepsen.nemesis.combined :as nc]
             [jepsen.os.debian :as debian]
+            [kahuna.checker.follower-reads :as follower-reads-checker]
             [kahuna.checker.placement :as placement-checker]
             [kahuna.checker.range :as range-checker]
             [kahuna.checker.recovery :as recovery]
             [kahuna.client :as kc]
             [kahuna.db :as kdb]
+            [kahuna.nemesis.follower-reads :as follower-reads]
             [kahuna.nemesis.health :as health]
             [kahuna.nemesis.membership :as membership]
             [kahuna.nemesis.placement :as placement]
@@ -112,6 +114,12 @@
         _           (when (and (contains? requested :range)
                                (not (contains? faults :range)))
                       (info "range fault dropped: it needs --key-range"))
+        ;; The server refuses to start with one and not the other. Said here, it
+        ;; costs a second instead of a cluster that never comes up.
+        _           (when (and (:follower-reads opts)
+                               (not (:commit-admission-lag-ms opts)))
+                      (throw (IllegalArgumentException.
+                               "--follower-reads needs --commit-admission-lag-ms")))
         db          (kdb/db (:tarball opts))
         nemesis-opts {:db        db
                       :nodes     (:nodes opts)
@@ -151,7 +159,8 @@
                       :key-space             key-space
                       :range-interval        (:range-interval opts 20)
                       :range-sampling        (get opts :range-sampling true)
-                      :range-sample-interval (:range-sample-interval opts 3)}
+                      :range-sample-interval (:range-sample-interval opts 3)
+                      :follower-reads        (:follower-reads opts)}
         ;; :membership and :placement are ours, not jepsen.nemesis.combined's —
         ;; it would ignore those faults silently and the test would run with no
         ;; roster or replica churn at all, which is exactly the kind of quiet
@@ -192,7 +201,11 @@
                             ;; property of a whole view at one instant, and the
                             ;; window a split puts it at risk in is milliseconds
                             ;; wide, so a final read would never see it.
-                            (range-nemesis/sampler-package nemesis-opts)))]
+                            (range-nemesis/sampler-package nemesis-opts)
+                            ;; Likewise an observer: how many reads each node
+                            ;; answered without leading the partition. Nothing in
+                            ;; an answer shows it.
+                            (follower-reads/sampler-package nemesis-opts)))]
     (merge tests/noop-test
            opts
            {;; The replication factor is in the name because it changes what the
@@ -212,7 +225,9 @@
                              ;; changes what the run means, not just how it is
                              ;; configured. A hash-routed result says nothing
                              ;; about ranges and vice versa.
-                             (when key-range? "-kr"))
+                             (when key-range? "-kr")
+                             ;; Likewise: a different node answers the reads.
+                             (when (:follower-reads opts) "-fr"))
             ;; The DB's one-time setup registers this space for key-range
             ;; routing, and the range nemesis and checker read it from here.
             ;; nil for a workload that has none, which turns all of it off.
@@ -238,6 +253,10 @@
                            ;; whose key space never left one descriptor split
                            ;; nothing. Makes no claim without --key-range.
                            :range     (range-checker/checker)
+                           ;; Also refuses a vacuous pass: a run in which the
+                           ;; leaders answered every read tested no follower.
+                           ;; Makes no claim without --follower-reads.
+                           :follower-reads (follower-reads-checker/checker)
                            :workload (:checker workload)})
             :generator  (gen/phases
                           (->> (:generator workload)
@@ -741,6 +760,22 @@
                                               300 s run may never reach."
     :parse-fn read-string
     :validate [pos? "must be positive"]]
+
+   [nil "--commit-admission-lag-ms MS" "Refuse a commit whose timestamp trails
+                                        the log entry that carries it by more
+                                        than this. Off unless set. The bound
+                                        that --follower-reads rests on."
+    :parse-fn read-string
+    :validate [pos-int? "must be a positive integer"]]
+
+   [nil "--follower-reads" "Let a follower answer reads at a past timestamp from
+                           its own state. Needs --commit-admission-lag-ms. Only
+                           the snapshot workload sends such reads, and only
+                           those older than the lag plus one to two seconds
+                           are served by a follower; a run with too few of them
+                           returns :unknown."
+    :default false
+    :assoc-fn (fn [m _ _] (assoc m :follower-reads true))]
 
    [nil "--snapshot-lease-ms MS" "Snapshot-hold lease (snapshot workload).
                                  Defaults to the time limit plus 300 s, so a

@@ -31,3 +31,15 @@
     (doseq [s ["partition" "kill" "pause" "membership" "placement" "range"]]
       (is (contains? core/all-faults (first (core/parse-faults s)))
           (str s " is not in all-faults")))))
+
+(deftest follower-reads-needs-the-admission-lag
+  (let [opts {:workload :snapshot :nodes ["n1" "n2" "n3"] :faults #{:partition}
+              :tarball "target/kahuna.tar.gz" :time-limit 1}]
+    (testing "the server would refuse to start, so the harness says it first"
+      (is (thrown-with-msg? IllegalArgumentException #"--commit-admission-lag-ms"
+                            (core/kahuna-test (assoc opts :follower-reads true)))))
+    (testing "and the run is named for it"
+      (is (= "kahuna-snapshot-partition-fr"
+             (:name (core/kahuna-test (assoc opts :follower-reads true
+                                                  :commit-admission-lag-ms 2000)))))
+      (is (= "kahuna-snapshot-partition" (:name (core/kahuna-test opts)))))))

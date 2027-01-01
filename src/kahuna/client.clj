@@ -554,6 +554,15 @@
   [node]
   (get! node "/v1/cluster/health" {:timeout 2000}))
 
+(defn dashboard-metrics
+  "Reads /v1/dashboard/metrics: the node's own counters and gauges, as
+  `[{:metric str :tags \"name=value\" :count n :last n} …]`. A counter starts at
+  zero when the process starts and has no row before its first count. The server
+  lists the metrics it serves here by name, so one that is missing from that
+  list looks the same as one that was never counted."
+  [node]
+  (:rows (get! node "/v1/dashboard/metrics" {:timeout 2000})))
+
 ;; ---------------------------------------------------------------------------
 ;; Per-partition replica placement (used by the placement nemesis and checker;
 ;; see src/kahuna/nemesis/placement.clj and src/kahuna/checker/placement.clj)

@@ -81,6 +81,26 @@
   [test]
   (pos? (replication-factor test)))
 
+(defn follower-reads?
+  "May a follower answer a read at a past timestamp in this test? The server
+  flag, the sampler and the checker all key off this."
+  [test]
+  (boolean (:follower-reads test)))
+
+(defn follower-read-args
+  "Follower-read flags for one node's command line, empty unless a run asks.
+
+  The admission lag is the bound that makes follower reads sound: a commit whose
+  timestamp trails the log by more than the lag is refused. It changes every
+  write, so it can be set without follower reads, to tell the two apart. The
+  server refuses to start with follower reads and no lag."
+  [test]
+  (concat
+    (when-let [ms (:commit-admission-lag-ms test)]
+      [:--commit-admission-lag-ms ms])
+    (when (follower-reads? test)
+      [:--follower-reads])))
+
 (defn zone
   "This node's zone, or nil when `--zones` is 0. Zones are assigned round-robin
   over the node list so consecutive nodes land in different zones — with 6 nodes
@@ -297,6 +317,7 @@
       [:--graceful-leave-on-shutdown])
     (placement-args test node)
     (range-args test)
+    (follower-read-args test)
     (when (:force-compaction test) compaction-args)
     (when join?
       [:--join-existing]))))
@@ -496,6 +517,32 @@
   (try+
     (true? (:ready (kc/cluster-health node)))
     (catch Object _ false)))
+
+(defn follower-read-counters
+  "What `node`'s process counted about follower reads since it started:
+
+      {:served    {\"get\" 41}            reads it answered without leading
+       :declined  {\"not_closed\" 7}      reads it left to the leader, by reason
+       :suspended {}                     times a partition stopped serving them
+       :closed-lag-ms 3185}              how old a read must be to be served
+
+  nil when the node does not answer, and when it reports no follower-read metric
+  at all. The server publishes the lag for as long as the feature is on, so a
+  node without it is one that cannot be measured, not one that served nothing."
+  [node]
+  (let [prefix "kahuna.kv.replica_read."
+        rows   (try+ (kc/dashboard-metrics node) (catch Object _ nil))
+        named  (group-by :metric rows)
+        family (fn [metric]
+                 (into {}
+                       (map (fn [{:keys [tags count]}]
+                              [(second (str/split tags #"=" 2)) count]))
+                       (named (str prefix metric))))]
+    (when-let [lag (first (named (str prefix "closed_lag_ms")))]
+      {:served        (family "served_total")
+       :declined      (family "declined_total")
+       :suspended     (family "suspended_total")
+       :closed-lag-ms (:last lag)})))
 
 (defn await-up!
   "Blocks until `node`'s HTTP port answers, up to `timeout` ms. Returns true, or

@@ -72,6 +72,8 @@ reach for:
 | `--key-range` | route the workload's key space by key order instead of by hash, so ranges exist to be split. Off by default and inert for `lock` and `sequencer` |
 | `--read-lock` | `append` only. `shared` takes a Shared point range lock before every read and holds it to commit, as CamusDB's serializable transactions do; `none` (default) reads bare. The only path through the range-lock handler this suite has — see the `append` namespace docstring for the G2 window it exists to keep closed |
 | `--kill-targets` | what `kill` aims at: `one,minority,majority,all`. Drop `all` for the `snapshot` workload — a full-cluster kill destroys every live snapshot hold, so the run re-acquires instead of measuring |
+| `--follower-reads` | let a follower answer reads at a past timestamp from its own state. Needs `--commit-admission-lag-ms`. Only `snapshot` sends such reads |
+| `--commit-admission-lag-ms` | refuse a commit whose timestamp trails its log entry by more than this. A follower serves a read only when it is older than this lag plus one to two seconds, so a low value (2000) gives a short run more of them |
 | `--concurrency` | total client threads; **must** be an exact multiple of `--concurrency-per-key` |
 | `--rate` | requests/sec per client |
 | `--time-limit` | seconds of load |
@@ -229,6 +231,14 @@ A run ends with a verdict map and either `Everything looks good!` or
   above.
 - `:range {:valid? :unknown}` — the key space never split (`:cause :vacuous`) or
   the run could not observe it (`:cause :unmeasured`). Not a pass; see above.
+- `:follower-reads {:valid? :unknown}` — followers served fewer than 25 reads
+  (`:cause :vacuous`; `:declined` says why), or no node reported the counters
+  (`:cause :unmeasured`; the server build must list `kahuna.kv.replica_read.*`
+  in `/v1/dashboard/metrics`). Not a pass: the leaders gave the answers, and
+  nothing in an answer shows it.
+- `:follower-reads {:valid? false}` — a node saw a commit at or below the
+  timestamp it had declared closed, so a follower read may have missed it. Look
+  for `serves no follower reads` in that node's `kahuna.log`.
 - `:observations {:valid? :unknown}` (register) — either nothing was ever
   acknowledged as written (`:cause :no-acked-writes`) or no read ever returned a
   value (`:cause :no-observed-reads`). Knossos will certify that second history
@@ -279,10 +289,12 @@ are never touched, so a pruned run is still fully re-analyzable.
 | `src/kahuna/checker/placement.clj` | placement safety, and the refusal to call a run that moved nothing a pass |
 | `src/kahuna/nemesis/range.clj` | splits and merges the workload's key space, and samples the range map |
 | `src/kahuna/checker/range.clj` | range coverage — no gap, no overlap — and the refusal to call a run that split nothing a pass |
+| `src/kahuna/nemesis/follower_reads.clj` | samples how many reads each node answered without leading the partition |
+| `src/kahuna/checker/follower_reads.clj` | the refusal to call a run in which no follower served a read a pass |
 | `src/kahuna/nemesis/health.clj` | samples `/v1/cluster/health` so recovery can be decomposed |
 | `src/kahuna/checker/recovery.clj` | how long after a fault ends until a request succeeds, split into initialisation and consensus |
 | `src/kahuna/core.clj` | test map, nemesis wiring, CLI |
-| `test/` | negative controls proving the lock, sequencer, register-observation, placement and range checkers can actually fail |
+| `test/` | negative controls proving the lock, sequencer, register-observation, placement, range and follower-read checkers can actually fail |
 | `docker/` | 6 Jepsen nodes + a control node |
 | `scripts/build-tarball.sh` | self-contained `Kahuna.Server` publish → `target/kahuna.tar.gz` |
 
@@ -293,7 +305,8 @@ as a matrix over workloads and fault sets — `register` under `partition`,
 `kill`, `partition,kill` and `pause`; `lock` under `partition`,
 `partition,kill` and `pause`; `append` and `sequencer` under `partition` and
 `partition,kill`; `snapshot` under `partition` and `partition,kill` with
-revision retention turned down so reclamation actually happens; `register`
+revision retention turned down so reclamation actually happens, and under
+`partition` once more with follower reads on; `register`
 under `membership`, which runs longer (900s) because a single leave/join cycle
 costs a minute or two; and five replication-factor jobs on six nodes —
 `register`, `append` and `lock` at RF 3, `register` at RF 1, and a scale-down
