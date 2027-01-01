@@ -399,6 +399,21 @@
             (swap! pending dissoc node)
             {:node node :outcome outcome :roster-version (:version roster)}))))))
 
+(defn quorum-up?
+  "Do enough `members` of the roster answer to commit a membership change?
+  `members` are the roster's nodes, `up` those of them that answer.
+
+  A rejoin is such a change, and `kdb/join!` waits up to 90 s for it. It waits
+  on the thread that runs every nemesis, so if `kill` holds a majority down, the
+  `:start :all` that would bring it back is queued behind the wait and the wait
+  cannot succeed. Seven of the 30 rejoins in the nightlies of 2026-12-20 to
+  2027-01-01 timed out that way, each with every fault frozen for 90 s.
+
+  This reads processes, not the network: a partition can still keep the joining
+  node away from the majority."
+  [members up]
+  (> (count up) (quot (count members) 2)))
+
 (defn nemesis
   "The placement nemesis. State — which nodes are currently out, which are
   waiting on the roster's verdict after a `Timeout` leave, which were dropped
@@ -537,11 +552,23 @@
                               (done (merge (state) value
                                            (when (seq settled) {:settled settled}))))]
                 (if-let [node (first (sort @out))]
-                  (let [_   (info "placement: rejoining" node)
-                        res (attempt (act! test node kdb/join!)
-                                     :join-failed)]
-                    (when (= :joined res) (swap! out disj node))
-                    (finish {:node node :join res}))
+                  (let [members (some->> (shuffle (vec (remove (excluded) (:nodes test))))
+                                         (some kdb/membership)
+                                         :members
+                                         (keep #(kdb/endpoint->node test %)))
+                        up      (filter kdb/up? members)]
+                    (if-not (quorum-up? members up)
+                      ;; The node stays in `out`, so the next :recommission
+                      ;; tries again.
+                      (finish {:node    node
+                               :skipped :no-quorum
+                               :members (sort members)
+                               :up      (sort up)})
+                      (let [_   (info "placement: rejoining" node)
+                            res (attempt (act! test node kdb/join!)
+                                         :join-failed)]
+                        (when (= :joined res) (swap! out disj node))
+                        (finish {:node node :join res}))))
                   (finish {:skipped :nobody-out})))))))
 
       (teardown! [this test])

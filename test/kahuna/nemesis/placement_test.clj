@@ -11,6 +11,7 @@
             [jepsen.generator :as gen]
             [jepsen.generator.context :as context]
             [jepsen.nemesis :as n]
+            [kahuna.db :as kdb]
             [kahuna.nemesis.placement :as placement]))
 
 (def ^:private gen #'placement/fault-generator)
@@ -265,3 +266,78 @@
   (testing "out of the roster, but the node's own table is unreadable"
     ;; A wrong :left-late is a kill wearing a leave's name, so this waits.
     (is (= :unknown (placement/settle-outcome "n3" 18 roster-without-n3 nil nil)))))
+
+;; ---------------------------------------------------------------------------
+;; A rejoin needs a quorum, and it blocks the thread that can restore one
+;; ---------------------------------------------------------------------------
+
+(deftest a-quorum-is-a-strict-majority-of-the-roster
+  (is (placement/quorum-up? ["n1" "n2" "n3" "n4" "n5"] ["n1" "n2" "n3"]))
+  (is (not (placement/quorum-up? ["n1" "n2" "n3" "n4" "n5"] ["n1" "n2"])))
+  (testing "half of an even roster is not enough"
+    (is (not (placement/quorum-up? ["n1" "n2" "n3" "n4"] ["n1" "n2"]))))
+  (testing "nobody answered for the roster"
+    (is (not (placement/quorum-up? nil [])))))
+
+(defn- rejoin-ops
+  "Runs `steps` against the nemesis on a six-node cluster that n6 leaves at the
+  first :decommission. A step is an op's :f, or a function to call between ops.
+  `down` is an atom with the nodes `kill` holds down.
+  Returns `{:values [op-value …] :joins n}`, where `:joins` counts the calls
+  that would have blocked the nemesis thread."
+  [down steps]
+  (let [test    {:nodes ["n1" "n2" "n3" "n4" "n5" "n6"] :replication-factor 3}
+        members (atom (set (map kdb/endpoint (:nodes test))))
+        joins   (atom 0)
+        nem     (placement/nemesis {})]
+    (with-redefs [kdb/up?         (fn [node] (not (@down node)))
+                  kdb/membership  (fn [node] (when-not (@down node)
+                                               {:version 1 :role "Voter" :members @members}))
+                  kdb/placement   (constantly {:partitions {}})
+                  placement/written-partitions  (constantly nil)
+                  placement/decommission-target (constantly {:node "n6" :reason :test})
+                  placement/act!  (fn [_ node f]
+                                    (condp = f
+                                      kdb/decommission! (do (swap! members disj (kdb/endpoint node))
+                                                            {:left true :outcome "Committed"})
+                                      kdb/join!         (do (swap! joins inc)
+                                                            (swap! members conj (kdb/endpoint node))
+                                                            :joined)))]
+      {:values (mapv (fn [step]
+                       (if (fn? step)
+                         (step)
+                         (:value (n/invoke! nem test {:type :info :f step}))))
+                     steps)
+       :joins  @joins})))
+
+(deftest a-rejoin-waits-for-the-next-turn-while-kill-holds-the-quorum-down
+  ;; 2026-12-31, 12:04:08: n1, n2 and n3 were down, n5 was told to rejoin, and
+  ;; the :start :all for the three ran only after the rejoin gave up at 12:05:39.
+  (let [down (atom #{})
+        {[_ _ skipped _ joined after] :values joins :joins}
+        (rejoin-ops down [:decommission
+                          #(reset! down #{"n1" "n2" "n3"})
+                          :recommission
+                          #(reset! down #{})
+                          :recommission
+                          :recommission])]
+    (is (= {:node "n6" :skipped :no-quorum :out ["n6"]
+            :members ["n1" "n2" "n3" "n4" "n5"] :up ["n4" "n5"]}
+           (select-keys skipped [:node :skipped :out :members :up])))
+    (is (= {:node "n6" :join :joined} (select-keys joined [:node :join])))
+    (is (= :nobody-out (:skipped after)))
+    (is (= 1 joins) "only the second attempt reached join!")))
+
+(deftest a-rejoin-goes-ahead-with-a-minority-down
+  (let [{[_ joined] :values} (rejoin-ops (atom #{"n1" "n2"})
+                                         [:decommission :recommission])]
+    (is (= :joined (:join joined)) "three of the five members answer")))
+
+(deftest a-rejoin-is-skipped-when-no-member-answers
+  (let [down (atom #{})
+        {[_ _ skipped] :values joins :joins}
+        (rejoin-ops down [:decommission
+                          #(reset! down #{"n1" "n2" "n3" "n4" "n5"})
+                          :recommission])]
+    (is (= :no-quorum (:skipped skipped)))
+    (is (= 0 joins))))
