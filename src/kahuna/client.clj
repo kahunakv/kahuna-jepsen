@@ -101,7 +101,8 @@
    104 :already-locked
    105 :prefix-lock-unsupported
    106 :range-locks
-   107 :safe-timestamp})
+   107 :safe-timestamp
+   116 :snapshot-too-old})
 
 ;; LockResponseType (Kahuna.Shared/Locks/LockResponseType.cs)
 (def lock-response-type
@@ -343,6 +344,70 @@
     {:type (kv-response-type (:type r)) :revision (:revision r) :raw r}))
 
 ;; ---------------------------------------------------------------------------
+;; Many keys at one past timestamp (used by the as-of workload; see
+;; src/kahuna/workload/as_of.clj)
+;;
+;; All three answer {:type kw :items [{:key :value :last-modified} …]}. The items
+;; mean something only when :type is :get. A scan gives an item for each key that
+;; has a value at the timestamp, and nothing for the others.
+;; ---------------------------------------------------------------------------
+
+(defn- as-of-item [i]
+  {:key           (:key i)
+   :value         (b64->str (:value i))
+   :last-modified (:lastModified i)})
+
+(defn get-many
+  "Reads `keys` at `t` in one request. The server splits the batch by partition,
+  and each item carries its own :type. The items are not in the order of `keys`."
+  [node keys t {:keys [timeout]}]
+  (let [r (post! node "/v1/kv/try-get-many"
+                 {:transactionId hlc-zero
+                  :readTimestamp t
+                  :items         (mapv (fn [k] {:key k :revision -1 :durability persistent})
+                                       keys)}
+                 {:timeout timeout})]
+    {:type  (kv-response-type (:type r))
+     :items (mapv #(assoc (as-of-item %) :type (kv-response-type (:type %)))
+                  (:items r))}))
+
+(defn get-bucket
+  "Reads every key of one key space at `t`."
+  [node key-space t {:keys [timeout]}]
+  (let [r (post! node "/v1/kv/get-by-bucket"
+                 {:transactionId hlc-zero
+                  :prefixKey     key-space
+                  :readTimestamp t
+                  :durability    persistent}
+                 {:timeout timeout})]
+    {:type  (kv-response-type (:type r))
+     :items (mapv as-of-item (:items r))}))
+
+(defn scan-at
+  "Reads every key of one key space at `t`, in pages of `page-size` keys.
+
+  Each page is a request of its own, so two pages of one scan can come from two
+  nodes. A page that fails fails the scan: the pages before it cannot tell which
+  keys are absent."
+  [node key-space t page-size {:keys [timeout]}]
+  (loop [cursor nil
+         items  []]
+    (let [r     (post! node "/v1/kv/get-by-range"
+                       (cond-> {:transactionId  hlc-zero
+                                :prefix         key-space
+                                :readTimestamp  t
+                                :limit          page-size
+                                :startInclusive true
+                                :durability     persistent}
+                         cursor (assoc :cursor cursor))
+                       {:timeout timeout})
+          type  (kv-response-type (:type r))
+          items (into items (map as-of-item) (:items r))]
+      (if (and (= :get type) (:hasMore r) (:nextCursor r))
+        (recur (:nextCursor r) items)
+        {:type type :items items}))))
+
+;; ---------------------------------------------------------------------------
 ;; Locks (used by the lock workload; see src/kahuna/workload/lock.clj)
 ;; ---------------------------------------------------------------------------
 
@@ -556,10 +621,11 @@
 
 (defn dashboard-metrics
   "Reads /v1/dashboard/metrics: the node's own counters and gauges, as
-  `[{:metric str :tags \"name=value\" :count n :last n} …]`. A counter starts at
-  zero when the process starts and has no row before its first count. The server
-  lists the metrics it serves here by name, so one that is missing from that
-  list looks the same as one that was never counted."
+  `[{:metric str :tags \"name=value\" :count n :last n} …]`. The server starts to
+  count at the first request to this endpoint, so what a process did before that
+  request is not in any row. A counter has no row before its first count. The
+  server lists the metrics it serves here by name, so one that is missing from
+  that list looks the same as one that was never counted."
   [node]
   (:rows (get! node "/v1/dashboard/metrics" {:timeout 2000})))
 

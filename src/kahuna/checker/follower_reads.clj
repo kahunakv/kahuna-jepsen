@@ -60,13 +60,15 @@
 (defn checker
   "A jepsen checker for follower reads.
 
-  * `:valid? true` — followers served at least `min-served` reads.
+  * `:valid? true` — followers served at least `min-served` reads, and as many of
+    each kind in the test's `:follower-read-kinds`.
   * `:valid? false` — a node saw a commit at or below its closed timestamp, or an
     entry time that went down.
   * `:valid? :unknown` — nothing was proven. `:cause :unmeasured` means that no
     node reported the counters: the server build does not have them in
     `/v1/dashboard/metrics`, or no node answered. `:cause :vacuous` means that
-    the leaders served almost everything. Look at `:declined` for the reason.
+    the leaders served almost everything, or every read of the kinds in
+    `:missing-kinds`. Look at `:declined` for the reason.
 
   Without `--follower-reads` this makes no claim."
   []
@@ -87,6 +89,9 @@
               served    (family :served)
               total     (reduce + 0 (mapcat vals (vals served)))
               suspended (family :suspended)
+              by-kind   (across served)
+              missing   (vec (sort (remove #(<= min-served (get by-kind % 0))
+                                           (:follower-read-kinds test))))
               broken    (for [[node reasons] suspended
                               [reason n]     reasons
                               :when (and (broken-promises reason) (pos? n))]
@@ -96,7 +101,7 @@
                                                (map (fn [[node ks]]
                                                       [node (reduce + 0 (vals ks))]))
                                                served)
-                         :served-by-kind (across served)
+                         :served-by-kind by-kind
                          :declined       (across (family :declined))
                          :suspended      (across suspended)
                          :max-closed-lag-ms
@@ -108,8 +113,9 @@
             (empty? by-node)
             (assoc base :valid? :unknown :cause :unmeasured)
 
-            (< total min-served)
-            (assoc base :valid? :unknown :cause :vacuous :min-served min-served)
+            (or (< total min-served) (seq missing))
+            (cond-> (assoc base :valid? :unknown :cause :vacuous :min-served min-served)
+              (seq missing) (assoc :missing-kinds missing))
 
             :else
             (assoc base :valid? true)))))))

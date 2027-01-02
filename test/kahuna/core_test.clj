@@ -43,3 +43,19 @@
              (:name (core/kahuna-test (assoc opts :follower-reads true
                                                   :commit-admission-lag-ms 2000)))))
       (is (= "kahuna-snapshot-partition" (:name (core/kahuna-test opts)))))))
+
+(deftest the-as-of-workload-names-every-key-space-it-writes
+  (let [opts {:workload :as-of :nodes ["n1" "n2" "n3"] :faults #{:partition :range}
+              :tarball "target/kahuna.tar.gz" :time-limit 1 :concurrency 6
+              :key-range true}
+        t    (core/kahuna-test opts)]
+    (is (= 4 (count (:key-spaces t))))
+    (testing "and cannot be range-routed, which takes one key space"
+      (is (= "kahuna-as-of-partition" (:name t)))
+      (is (nil? (:key-space t))))
+    (testing "a workload with one key space names that one"
+      (is (= ["jepsen/snapshot"]
+             (:key-spaces (core/kahuna-test (assoc opts :workload :snapshot))))))
+    (testing "one thread per node would let a waiting transaction block every read"
+      (is (thrown-with-msg? IllegalArgumentException #"at least two per node"
+                            (core/kahuna-test (assoc opts :concurrency 5)))))))

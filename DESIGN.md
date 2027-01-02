@@ -83,6 +83,69 @@ Kahuna has no native list-append, so an append is a read-modify-write inside the
 session. The read half is deliberate: it puts the key in the transaction's read
 set, which is exactly the conflict the isolation level is supposed to police.
 
+## Reads at a past timestamp: the model is exact
+
+`as-of` compares every answer with the one correct answer, and not with other
+reads. That is possible because Kahuna's commit answer carries the commit
+timestamp. The state of a key at T is the write with the highest commit timestamp
+at or below T, and the client knows each of those.
+
+The harness does not need to know which node gave an answer, and it cannot: a
+follower that declines a read forwards it, and the two answers look the same.
+`:follower-reads` measures that from the server's own counters. The two verdicts
+go together. `:as-of` says that the answers are correct, and `:follower-reads`
+says that followers gave enough of them for that to mean something.
+
+One thing is not exact: a transaction whose commit request got no clear answer.
+The checker does not guess. A value carries its commit timestamp, so the first
+read that shows the transaction settles it, and from then on all its keys must
+show it. A delete has no value to read, so an absent key that an unsettled
+transaction may have deleted is counted as `:undecided`. A large `:undecided`
+means a weaker run, and not a wrong one.
+
+The client classifies more failures as definite than `append` does. Kahuna commits
+an interactive session only on request, and rolls an abandoned one back, so a
+transaction that failed before its commit request was sent is `:fail`, also after a
+timeout. If a value of it
+appears later, that is an `:aborted` violation and a real one.
+
+Writers and readers are separate threads. A node that is cut off holds each
+transaction until it times out, and the answers of that node matter most. With
+one pool of threads, the transactions would take every thread it has.
+
+### The controls that were run against a broken server
+
+On 2027-01-01, three local processes ran the workload with one network cut per
+18 s, against a server with one safety check removed:
+
+| Removed from the server | Result |
+|---|---|
+| the comparison of the read timestamp with the closed timestamp | 45 `:stale` of 4467 keys, in 120 s |
+| the refusal of a timestamp that an installed snapshot does not carry (replication factor 2, with replica moves) | 12 `:missing` of 6502 keys, one of them torn, in 260 s |
+
+### The defect that it found on its first day
+
+The unmodified server (`0bb11c74`) passed three runs and failed the fourth:
+23 `:missing` of 10471 keys in 420 s, with cuts, kills and replica moves at factor
+2. All 23 came from five `:bucket` and `:scan` reads. No point read and no batch was
+wrong.
+
+The refusal in the second row of the table looked at the wrong partition for a
+scan. It located the bare prefix `jepsen/as-of/1` as if it were a key, and the key
+space of that key is `jepsen/as-of`. A seeded replica thus answered "no keys" at a
+timestamp for which it refused each point read. The answer stayed wrong on every
+node and after a restart. Kahuna `2c092ab2` corrects the check. With an earlier
+version of that correction, the same run had no violation in 11126 keys, with nine
+snapshot installs.
+
+Three things in the workload make this visible. The third was chance, and it stays:
+
+- it reads one key space by point reads and by scans at the same timestamps
+- it reads far enough back to be older than the history in a snapshot
+- its key spaces have a slash in their names, and it names them without a trailing
+  slash. A scan of `jepsen/as-of/1/`, or of a key space such as `orders`, was
+  correct
+
 ## Sequences: gaps are legal, duplicates never are
 
 The sequencer workload checks *less* than it could, on purpose.

@@ -12,6 +12,7 @@
             [jepsen.generator.context :as context]
             [jepsen.nemesis :as n]
             [kahuna.db :as kdb]
+            [kahuna.hash :as hash]
             [kahuna.nemesis.placement :as placement]))
 
 (def ^:private gen #'placement/fault-generator)
@@ -125,6 +126,20 @@
           drawn     (set (repeatedly 100 #(:node (placement/decommission-target
                                                    test-map placement #{2 5} #{}))))]
       (is (= #{"n1" "n4"} drawn)))))
+
+(deftest written-partitions-covers-every-key-space
+  (let [rule {:hash-algorithm hash/algorithm :hash-pool-size 8 :hash-partition-offset 1}]
+    (with-redefs [kdb/routing (fn [_ _] rule)]
+      (is (= {:partitions (set (map #(hash/hash-partition rule %) ["a/0" "a/1"])) :via :hash}
+             (placement/written-partitions (assoc test-map :key-spaces ["a/0" "a/1"]))))
+      (is (nil? (placement/written-partitions test-map)) "a lock workload writes no keys"))
+    (testing "a range-routed space gives its descriptors"
+      (with-redefs [kdb/routing (fn [_ space]
+                                  (assoc rule :key-spaces
+                                         [{:key-space space
+                                           :ranges [{:partition-id 4} {:partition-id 9}]}]))]
+        (is (= {:partitions #{4 9} :via :ranges}
+               (placement/written-partitions (assoc test-map :key-spaces ["a"]))))))))
 
 (defn- first-op-time
   "The :time, in seconds, of the first op a generator schedules at ctx time 0."

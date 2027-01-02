@@ -21,6 +21,7 @@
             [kahuna.nemesis.placement :as placement]
             [kahuna.nemesis.range :as range-nemesis]
             [kahuna.workload.append :as append]
+            [kahuna.workload.as-of :as as-of]
             [kahuna.workload.lock :as lock]
             [kahuna.workload.register :as register]
             [kahuna.workload.sequencer :as sequencer]
@@ -31,7 +32,8 @@
    :lock      lock/workload
    :append    append/workload
    :sequencer sequencer/workload
-   :snapshot  snapshot/workload})
+   :snapshot  snapshot/workload
+   :as-of     as-of/workload})
 
 (def all-faults
   "Clock faults are NOT in the default set on purpose: settimeofday inside a
@@ -92,13 +94,14 @@
         requested   (set (:faults opts all-faults))
         ;; The workload names the key space it stores keys in; a workload whose
         ;; state is locks or sequences names none, and cannot be range-routed.
+        ;; Nor can one that stores its keys in several (:key-spaces).
         ;; Asking for --key-range there is a mistake worth saying out loud
         ;; rather than silently honouring half of.
         key-space   (:key-space workload)
         key-range?  (boolean (and (:key-range opts) key-space))
         _           (when (and (:key-range opts) (not key-range?))
                       (info "--key-range ignored:" (name (:workload opts))
-                            "stores no key/value key space to route"))
+                            "has no single key/value key space to route"))
         ;; :placement needs replica sets to move, and at RF 0 there are none.
         ;; :range needs range descriptors, and a hash-routed key space has none.
         ;; Dropping them here rather than letting the packages no-op keeps the
@@ -233,6 +236,13 @@
             ;; nil for a workload that has none, which turns all of it off.
             :key-space  key-space
             :key-range  key-range?
+            ;; Every key space the workload writes. The placement nemesis aims
+            ;; its decommissions at their partitions.
+            :key-spaces (or (:key-spaces workload)
+                            (when key-space [key-space]))
+            ;; The kinds of read a follower must have served, for a workload that
+            ;; sends several. nil asks for none in particular.
+            :follower-read-kinds (:follower-read-kinds workload)
             :os         debian/os
             :db         db
             :client     (:client workload)
@@ -694,7 +704,8 @@
     :parse-fn keyword
     :validate [#{:none :shared} "must be none or shared"]]
 
-   [nil "--key-count COUNT" "Keys in play at once (append workload)"
+   [nil "--key-count COUNT" "Keys in play at once (append workload), or keys in
+                            each of the four key spaces (as-of workload)"
     :default 5
     :parse-fn read-string]
 
@@ -770,8 +781,8 @@
 
    [nil "--follower-reads" "Let a follower answer reads at a past timestamp from
                            its own state. Needs --commit-admission-lag-ms. Only
-                           the snapshot workload sends such reads, and only
-                           those older than the lag plus one to two seconds
+                           the snapshot and as-of workloads send such reads, and
+                           only those older than the lag plus one to two seconds
                            are served by a follower; a run with too few of them
                            returns :unknown."
     :default false

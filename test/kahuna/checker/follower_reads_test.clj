@@ -67,3 +67,16 @@
 (deftest no-claim-without-the-flag
   (is (= {:valid? true :follower-reads false}
          (checker/check (fr/checker) {:nodes ["n1"]} [] {}))))
+
+(deftest a-workload-can-ask-for-each-kind-of-read
+  (let [check (fn [served]
+                (checker/check (fr/checker)
+                               (assoc test-map :follower-read-kinds #{"get" "bucket"})
+                               [(sample {"n1" {:served served :declined {} :suspended {}
+                                               :closed-lag-ms 3000}})]
+                               {}))]
+    (is (true? (:valid? (check {"get" 25 "bucket" 25}))))
+    (testing "many reads of one kind say nothing about the other"
+      (is (= [:unknown :vacuous ["bucket"]]
+             ((juxt :valid? :cause :missing-kinds) (check {"get" 500 "bucket" 24}))))
+      (is (= ["bucket"] (:missing-kinds (check {"get" 500})))))))

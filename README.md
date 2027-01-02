@@ -6,7 +6,7 @@ Jepsen tests for [Kahuna](https://github.com/kahunakv/kahuna) — a distributed
 lock manager, key/value store and sequencer built on Raft (Kommander) with
 MVCC and 2PC transactions.
 
-Five workloads run against a 5-node cluster while a nemesis partitions,
+Six workloads run against a 5-node cluster while a nemesis partitions,
 kills and pauses nodes:
 
 | Workload | What it checks |
@@ -16,6 +16,7 @@ kills and pauses nodes:
 | `append` | serializability of interactive transactions (Elle list-append) |
 | `sequencer` | no id handed out twice, allocation-range integrity, idempotent replay |
 | `snapshot` | a pinned MVCC snapshot never changes its answer |
+| `as-of` | a read at a past timestamp — one key, a batch, a whole key space — is the exact state at that timestamp, on every node, with each transaction visible on all of its keys or on none |
 
 Any of them can also run against a **placed** cluster — six nodes, a
 per-partition replication factor, and a nemesis that moves replicas while the
@@ -66,19 +67,19 @@ reach for:
 
 | Flag | Meaning |
 |---|---|
-| `--workload` | `register`, `lock`, `append`, `sequencer` or `snapshot` |
+| `--workload` | `register`, `lock`, `append`, `sequencer`, `snapshot` or `as-of` |
 | `--faults` | comma-separated `partition,kill,pause,membership,placement,range,clock`, `all`, or `none` for a fault-free control run |
 | `--replication-factor` | voter replicas per range. 0 (default) is full replication and changes nothing; 3 is the standard placed profile, 1 the highest-signal cheap one |
-| `--key-range` | route the workload's key space by key order instead of by hash, so ranges exist to be split. Off by default and inert for `lock` and `sequencer` |
+| `--key-range` | route the workload's key space by key order instead of by hash, so ranges exist to be split. Off by default and inert for `lock`, `sequencer` and `as-of` |
 | `--read-lock` | `append` only. `shared` takes a Shared point range lock before every read and holds it to commit, as CamusDB's serializable transactions do; `none` (default) reads bare. The only path through the range-lock handler this suite has — see the `append` namespace docstring for the G2 window it exists to keep closed |
 | `--kill-targets` | what `kill` aims at: `one,minority,majority,all`. Drop `all` for the `snapshot` workload — a full-cluster kill destroys every live snapshot hold, so the run re-acquires instead of measuring |
-| `--follower-reads` | let a follower answer reads at a past timestamp from its own state. Needs `--commit-admission-lag-ms`. Only `snapshot` sends such reads |
+| `--follower-reads` | let a follower answer reads at a past timestamp from its own state. Needs `--commit-admission-lag-ms`. Only `snapshot` and `as-of` send such reads |
 | `--commit-admission-lag-ms` | refuse a commit whose timestamp trails its log entry by more than this. A follower serves a read only when it is older than this lag plus one to two seconds, so a low value (2000) gives a short run more of them |
-| `--concurrency` | total client threads; **must** be an exact multiple of `--concurrency-per-key` |
+| `--concurrency` | total client threads; **must** be an exact multiple of `--concurrency-per-key`. `as-of` needs at least two per node |
 | `--rate` | requests/sec per client |
 | `--time-limit` | seconds of load |
 | `--ephemeral` | use `Ephemeral` durability instead of `Persistent` |
-| `--revision-retention` | persisted MVCC revisions kept per key. Leave it at the server default (keep forever) and the `snapshot` workload cannot fail: history a hold failed to protect would still be on disk |
+| `--revision-retention` | persisted MVCC revisions kept per key. Leave it at the server default (keep forever) and the `snapshot` workload cannot fail: history a hold failed to protect would still be on disk. Leave it there for `as-of`, which holds no snapshots and reads that history |
 
 Run `lein test` for the unit tests — negative controls proving the lock,
 sequencer, register-observation and placement checkers actually reject real
@@ -232,7 +233,9 @@ A run ends with a verdict map and either `Everything looks good!` or
 - `:range {:valid? :unknown}` — the key space never split (`:cause :vacuous`) or
   the run could not observe it (`:cause :unmeasured`). Not a pass; see above.
 - `:follower-reads {:valid? :unknown}` — followers served fewer than 25 reads
-  (`:cause :vacuous`; `:declined` says why), or no node reported the counters
+  (`:cause :vacuous`; `:declined` says why), or fewer than 25 of a kind that the
+  workload asks for (`:missing-kinds`; `as-of` asks for all four of its read
+  paths), or no node reported the counters
   (`:cause :unmeasured`; the server build must list `kahuna.kv.replica_read.*`
   in `/v1/dashboard/metrics`). Not a pass: the leaders gave the answers, and
   nothing in an answer shows it.
@@ -256,6 +259,14 @@ A run ends with a verdict map and either `Everything looks good!` or
   current revision and so never touched retained history. Both are vacuous
   passes; check `:reads-below-head` and `:max-depth` before believing a green
   snapshot run.
+- `:as-of {:valid? false}` — a read at a past timestamp was not the state at that
+  timestamp. `:violations` gives the key, the value it read, the value it had to
+  read, and the node that was asked. `:stale` and `:missing` mean that the answer
+  lacks a commit. `:torn? true` means that another key of the same read shows
+  that commit, so the client saw a part of a transaction.
+- `:as-of {:valid? :unknown}` — fewer than 25 keys were read behind their current
+  version, or fewer than 25 transactions wrote in more than one key space. Not a
+  pass.
 
 Everything from a run lands in `store/<test>/<timestamp>/` — history, verdict,
 timeline HTML, latency plots and per-node server logs.
@@ -284,6 +295,7 @@ are never touched, so a pruned run is still fully re-analyzable.
 | `src/kahuna/workload/append.clj` | Elle list-append over interactive transactions |
 | `src/kahuna/workload/sequencer.clj` | duplicate-free id allocation across leader changes |
 | `src/kahuna/workload/snapshot.clj` | MVCC snapshot reads pinned by snapshot holds |
+| `src/kahuna/workload/as_of.clj` | multi-key transactions, and reads of many keys at past timestamps, against an exact model |
 | `src/kahuna/nemesis/membership.clj` | removes a node from the Raft roster and rejoins it |
 | `src/kahuna/nemesis/placement.clj` | moves replicas: per-range factor overrides, decommission/rejoin, and the placement-table sampler |
 | `src/kahuna/checker/placement.clj` | placement safety, and the refusal to call a run that moved nothing a pass |
@@ -294,7 +306,7 @@ are never touched, so a pruned run is still fully re-analyzable.
 | `src/kahuna/nemesis/health.clj` | samples `/v1/cluster/health` so recovery can be decomposed |
 | `src/kahuna/checker/recovery.clj` | how long after a fault ends until a request succeeds, split into initialisation and consensus |
 | `src/kahuna/core.clj` | test map, nemesis wiring, CLI |
-| `test/` | negative controls proving the lock, sequencer, register-observation, placement, range and follower-read checkers can actually fail |
+| `test/` | negative controls proving the lock, sequencer, register-observation, as-of, placement, range and follower-read checkers can actually fail |
 | `docker/` | 6 Jepsen nodes + a control node |
 | `scripts/build-tarball.sh` | self-contained `Kahuna.Server` publish → `target/kahuna.tar.gz` |
 
@@ -306,7 +318,8 @@ as a matrix over workloads and fault sets — `register` under `partition`,
 `partition,kill` and `pause`; `append` and `sequencer` under `partition` and
 `partition,kill`; `snapshot` under `partition` and `partition,kill` with
 revision retention turned down so reclamation actually happens, and under
-`partition` once more with follower reads on; `register`
+`partition` once more with follower reads on; `as-of` on six nodes at RF 3
+under `partition,kill,placement`, also with follower reads on; `register`
 under `membership`, which runs longer (900s) because a single leave/join cycle
 costs a minute or two; and five replication-factor jobs on six nodes —
 `register`, `append` and `lock` at RF 3, `register` at RF 1, and a scale-down

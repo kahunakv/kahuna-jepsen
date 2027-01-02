@@ -196,6 +196,37 @@ jobs:
             revision_cleanup_interval: 10
             commit_admission_lag_ms: 2000
             follower_reads: true
+          # Follower reads of many keys, while the replicas move. The job above
+          # reads one key at a time at full replication, so it cannot show a
+          # scan that misses a key, a transaction that is visible in part, or a
+          # replica that answers after a snapshot seeded it.
+          #
+          # Each part of the config is one of those conditions. `placement` and
+          # `force_compaction` give the seeded replicas: a snapshot carries only
+          # the last seconds of history, and the replica must refuse an older
+          # timestamp. `partition` gives the replica that is behind. `kill`
+          # gives the log replay after a restart, and the transactions that stay
+          # prepared. With six nodes at factor 3, a batch over four partitions
+          # gets its answers from several nodes.
+          #
+          # Three threads per node: one writes and two read. The workload
+          # refuses to start with fewer than two, because a transaction on a
+          # node that is cut off holds its thread until it times out.
+          #
+          # No revision_retention: the workload holds no snapshots, and needs
+          # the whole history to read from.
+          - workload: as-of
+            faults: partition,kill,placement
+            nodes: n1,n2,n3,n4,n5,n6
+            concurrency: 18
+            ops_per_key: 60
+            kill_targets: one,majority
+            time_limit: 600
+            partitions: 8
+            replication_factor: 3
+            force_compaction: true
+            commit_admission_lag_ms: 2000
+            follower_reads: true
           # `pause` (SIGSTOP) is the fault the other jobs cannot simulate: the
           # process keeps its TCP connections and its leases but stops answering,
           # so peers see a live-but-mute node rather than a refused connection or

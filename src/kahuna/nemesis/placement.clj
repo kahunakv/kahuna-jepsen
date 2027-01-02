@@ -180,9 +180,25 @@
 ;; Aiming at the partition the workload writes
 ;; ---------------------------------------------------------------------------
 
+(defn- space-partitions
+  "`written-partitions` for one key space."
+  [test key-space]
+  (when-let [routing (some #(kdb/routing % key-space)
+                           (shuffle (vec (:nodes test))))]
+    (let [ranged (->> (:key-spaces routing)
+                      (filter #(= key-space (:key-space %)))
+                      (mapcat :ranges)
+                      (keep :partition-id)
+                      set)]
+      (if (seq ranged)
+        {:partitions ranged :via :ranges}
+        (when-let [pid (hash/hash-partition routing key-space)]
+          {:partitions #{pid} :via :hash})))))
+
 (defn written-partitions
   "The data partitions the workload's writes land on, read from the routing
-  rule the cluster publishes, or nil when that cannot be known.
+  rule the cluster publishes, or nil when that cannot be known. A workload that
+  writes several key spaces gets the partitions of all of them.
 
   Under hash routing a whole key space lands on one partition, so a register
   or append run writes exactly one of its eight partitions and the other seven
@@ -199,18 +215,10 @@
   changes its hash yields *no* answer rather than a wrong one. Returns
   `{:partitions #{pid …} :via :ranges | :hash}`."
   [test]
-  (when-let [key-space (:key-space test)]
-    (when-let [routing (some #(kdb/routing % key-space)
-                             (shuffle (vec (:nodes test))))]
-      (let [ranged (->> (:key-spaces routing)
-                        (filter #(= key-space (:key-space %)))
-                        (mapcat :ranges)
-                        (keep :partition-id)
-                        set)]
-        (if (seq ranged)
-          {:partitions ranged :via :ranges}
-          (when-let [pid (hash/hash-partition routing key-space)]
-            {:partitions #{pid} :via :hash}))))))
+  (let [found (keep #(space-partitions test %) (:key-spaces test))]
+    (when (seq found)
+      {:partitions (into #{} (mapcat :partitions) found)
+       :via        (:via (first found))})))
 
 (defn decommission-target
   "Which node the next `:decommission` drains.
